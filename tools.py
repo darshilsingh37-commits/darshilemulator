@@ -124,15 +124,33 @@ def is_boot_completed(adb: Path, serial: str) -> bool:
     return rc == 0 and out.strip() == "1"
 
 
+def _emulator_audio_env(headless: bool) -> dict[str, str]:
+    """Configure QEMU audio env vars to prevent 44.1kHz resampling and 10ms buffer distortion."""
+    env = os.environ.copy()
+    if headless:
+        # Timer-based virtual audio device keeps Android audio HAL active for clean scrcpy capture
+        # without QEMU DirectSound playing distorted audio in the background.
+        env["QEMU_AUDIO_DRV"] = "none"
+    else:
+        env["QEMU_AUDIO_DRV"] = "dsound"
+        env["QEMU_AUDIO_DAC_FIXED_FREQ"] = "48000"
+        env["QEMU_AUDIO_ADC_FIXED_FREQ"] = "48000"
+        env["QEMU_DSOUND_LATENCY_MILLIS"] = "40"
+        env["QEMU_DSOUND_BUFSIZE_OUT"] = "32768"
+        env["QEMU_DSOUND_BUFSIZE_IN"] = "32768"
+        env["QEMU_AUDIO_TIMER_PERIOD"] = "200"
+    return env
+
+
 def start_emulator(
     tools: ToolPaths,
     avd_name: str = DEFAULT_AVD_NAME,
     headless: bool = False,
     cold_boot: bool = False,
     memory_mb: int = 8192,
-    cores: int = 6,
+    cores: int = 8,
 ) -> subprocess.Popen[str]:
-    """Launch the AVD with hardware GPU, multi-core, and low-overhead flags."""
+    """Launch the AVD with hardware GPU, multi-core, fixed audio, and low-overhead flags."""
     if not tools.emulator:
         raise FileNotFoundError("Android emulator executable not found.")
 
@@ -160,6 +178,7 @@ def start_emulator(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
+        env=_emulator_audio_env(headless),
         creationflags=_creation_flags(),
     )
 
@@ -174,11 +193,14 @@ def launch_scrcpy(
     serial: str,
     package: str | None = None,
     resolution: str = "1280x720/240",
-    max_fps: int = 120,
+    max_fps: int = 60,
+    video_bit_rate: str = "20M",
     gamepad_uhid: bool = True,
     new_display: bool = False,
+    force_horizontal: bool = True,
+    forward_audio: bool = True,
 ) -> subprocess.Popen[str]:
-    """Launch scrcpy attached to the emulator, optionally as a dedicated app window."""
+    """Launch scrcpy with Direct3D rendering, high-bitrate smooth video, and uncompressed PCM audio."""
     if not tools.scrcpy:
         raise FileNotFoundError("scrcpy.exe not found.")
 
@@ -188,8 +210,17 @@ def launch_scrcpy(
         serial,
         "--max-fps",
         str(max_fps),
+        "--video-bit-rate",
+        video_bit_rate,
+        "--render-driver=direct3d",
         "--stay-awake",
     ]
+    if forward_audio:
+        cmd.extend(["--audio-codec=raw", "--audio-buffer=80"])
+    else:
+        cmd.append("--no-audio")
+    if force_horizontal:
+        cmd.append("--display-orientation=0")
     if gamepad_uhid:
         cmd.append("--gamepad=uhid")
     if new_display:
@@ -270,16 +301,44 @@ def install_package_file(
     return False, f"Unsupported package format: {file_path.suffix}"
 
 
+def apply_landscape_lock(adb: Path, serial: str, enabled: bool = True) -> list[str]:
+    """Force Android WindowManager to stay horizontal and ignore portrait orientation requests."""
+    if enabled:
+        cmds = [
+            ["shell", "settings", "put", "system", "accelerometer_rotation", "0"],
+            ["shell", "settings", "put", "system", "user_rotation", "0"],
+            ["shell", "wm", "user-rotation", "lock", "0"],
+            ["shell", "wm", "fixed-to-user-rotation", "enabled"],
+            ["shell", "wm", "set-ignore-orientation-request", "true"],
+            ["shell", "wm", "set-letterbox-style", "--backgroundType", "app_color_background", "--cornerRadius", "12"],
+        ]
+    else:
+        cmds = [
+            ["shell", "wm", "set-ignore-orientation-request", "false"],
+            ["shell", "wm", "fixed-to-user-rotation", "disabled"],
+            ["shell", "wm", "user-rotation", "free"],
+            ["shell", "settings", "put", "system", "accelerometer_rotation", "1"],
+        ]
+
+    errors: list[str] = []
+    for args in cmds:
+        rc, out = run_cmd([str(adb), "-s", serial, *args], timeout=10)
+        if rc != 0:
+            errors.append(f"{' '.join(args)}: {out}")
+    return errors
+
+
 def apply_performance_and_debloat(
     adb: Path,
     serial: str,
     log_cb: Callable[[str], None] | None = None,
+    force_horizontal: bool = True,
 ) -> tuple[int, int]:
-    """Apply fast animations, freeform multi-window flags, and disable non-essential bloat."""
+    """Apply smooth animations, freeform multi-window flags, landscape lock, and de-bloat."""
     settings_cmds = [
-        ("global", "window_animation_scale", "0.25"),
-        ("global", "transition_animation_scale", "0.25"),
-        ("global", "animator_duration_scale", "0.25"),
+        ("global", "window_animation_scale", "0.5"),
+        ("global", "transition_animation_scale", "0.5"),
+        ("global", "animator_duration_scale", "0.5"),
         ("global", "enable_freeform_support", "1"),
         ("global", "force_resizable_activities", "1"),
         ("global", "enable_non_resizable_multi_window", "1"),
@@ -288,6 +347,11 @@ def apply_performance_and_debloat(
     ]
     for namespace, key, val in settings_cmds:
         run_cmd([str(adb), "-s", serial, "shell", "settings", "put", namespace, key, val], timeout=10)
+
+    errs = apply_landscape_lock(adb, serial, enabled=force_horizontal)
+    if errs and log_cb:
+        for err in errs:
+            log_cb(f"Orientation warning: {err}")
 
     disabled = 0
     for pkg in BLOAT_PACKAGES:

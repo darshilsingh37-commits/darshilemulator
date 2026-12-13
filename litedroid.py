@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -11,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from tools import (
     DEFAULT_AVD_NAME,
     ToolPaths,
+    apply_landscape_lock,
     apply_performance_and_debloat,
     discover_tools,
     get_running_emulator_serial,
@@ -25,14 +28,25 @@ from tools import (
 )
 
 
-BG = "#11161d"
-PANEL = "#19212b"
-CARD = "#202a37"
-FG = "#e6edf3"
+BG = "#0f141b"
+PANEL = "#171f29"
+CARD = "#1f2937"
+BORDER = "#2b3748"
+FG = "#edf2f7"
 MUTED = "#9aa7b6"
 ACCENT = "#3b82f6"
 GREEN = "#22c55e"
 RED = "#ef4444"
+
+
+def _enable_dpi_awareness() -> None:
+    """Enable sharp high-DPI rendering on Windows 10/11."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
 
 
 class LiteDroidApp(tk.Tk):
@@ -41,8 +55,8 @@ class LiteDroidApp(tk.Tk):
     def __init__(self, initial_apks: list[Path] | None = None) -> None:
         super().__init__()
         self.title("LiteDroid — Lightweight Android Launcher")
-        self.geometry("920x640")
-        self.minsize(780, 540)
+        self.geometry("980x680")
+        self.minsize(840, 560)
         self.configure(bg=BG)
 
         self.tools: ToolPaths = discover_tools()
@@ -51,13 +65,15 @@ class LiteDroidApp(tk.Tk):
         self.initial_apks = initial_apks or []
 
         self.avd_var = tk.StringVar(value=DEFAULT_AVD_NAME)
-        self.headless_var = tk.BooleanVar(value=False)
+        self.headless_var = tk.BooleanVar(value=True)
         self.cold_boot_var = tk.BooleanVar(value=False)
-        self.ram_var = tk.StringVar(value="8192")
-        self.cores_var = tk.StringVar(value="6")
-        self.res_var = tk.StringVar(value="1280x720/240")
-        self.fps_var = tk.StringVar(value="120")
+        self.force_landscape_var = tk.BooleanVar(value=True)
+        self.audio_var = tk.BooleanVar(value=True)
         self.gamepad_var = tk.BooleanVar(value=True)
+        self.ram_var = tk.StringVar(value="8192")
+        self.cores_var = tk.StringVar(value="8")
+        self.res_var = tk.StringVar(value="1920x1080/320")
+        self.fps_var = tk.StringVar(value="60")
         self.show_sys_var = tk.BooleanVar(value=False)
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Checking emulator status...")
@@ -74,8 +90,8 @@ class LiteDroidApp(tk.Tk):
         style.configure("TFrame", background=BG)
         style.configure("Panel.TFrame", background=PANEL)
         style.configure("TLabel", background=BG, foreground=FG, font=("Segoe UI", 10))
-        style.configure("Panel.TLabel", background=PANEL, foreground=FG, font=("Segoe UI", 10))
-        style.configure("Title.TLabel", background=BG, foreground=FG, font=("Segoe UI", 14, "bold"))
+        style.configure("Panel.TLabel", background=PANEL, foreground=FG, font=("Segoe UI", 10, "bold"))
+        style.configure("Title.TLabel", background=BG, foreground=FG, font=("Segoe UI", 15, "bold"))
         style.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=("Segoe UI", 9))
         style.configure("TCheckbutton", background=PANEL, foreground=FG, font=("Segoe UI", 9))
         style.map("TCheckbutton", background=[("active", PANEL)])
@@ -106,14 +122,14 @@ class LiteDroidApp(tk.Tk):
             textvariable=self.status_var,
             bg=CARD,
             fg=MUTED,
-            padx=10,
-            pady=4,
+            padx=12,
+            pady=5,
             font=("Segoe UI", 9, "bold"),
         )
         self.status_badge.pack(side="right")
 
         # Launch & Hardware Bar
-        ctrl = tk.Frame(self, bg=PANEL, padx=14, pady=10)
+        ctrl = tk.Frame(self, bg=PANEL, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
         ctrl.pack(fill="x", padx=16, pady=(0, 10))
 
         row1 = tk.Frame(ctrl, bg=PANEL)
@@ -124,30 +140,43 @@ class LiteDroidApp(tk.Tk):
         self._btn(row1, "Apply Optimizations & De-bloat", self.on_optimize).pack(side="right")
 
         row2 = tk.Frame(ctrl, bg=PANEL)
-        row2.pack(fill="x")
-        ttk.Checkbutton(row2, text="Headless (-no-window, pair with scrcpy)", variable=self.headless_var).pack(
-            side="left", padx=(0, 14)
-        )
-        ttk.Checkbutton(row2, text="Cold Boot", variable=self.cold_boot_var).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(row2, text="Gamepad UHID", variable=self.gamepad_var).pack(side="left", padx=(0, 14))
-
-        ttk.Label(row2, text="RAM (MB):", style="Muted.TLabel").pack(side="left", padx=(6, 4))
-        ttk.Combobox(row2, textvariable=self.ram_var, values=["4096", "6144", "8192", "12288"], width=6, state="readonly").pack(side="left", padx=(0, 10))
-        ttk.Label(row2, text="Cores:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
-        ttk.Combobox(row2, textvariable=self.cores_var, values=["4", "6", "8"], width=3, state="readonly").pack(side="left", padx=(0, 10))
-        ttk.Label(row2, text="Window Res:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
-        ttk.Combobox(
+        row2.pack(fill="x", pady=(0, 6))
+        ttk.Checkbutton(
             row2,
+            text="Smooth Headless + scrcpy (Clean Audio)",
+            variable=self.headless_var,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            row2,
+            text="Force Horizontal (Landscape)",
+            variable=self.force_landscape_var,
+            command=self.on_toggle_landscape,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(row2, text="Audio", variable=self.audio_var).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(row2, text="Gamepad UHID", variable=self.gamepad_var).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(row2, text="Cold Boot", variable=self.cold_boot_var).pack(side="left")
+
+        row3 = tk.Frame(ctrl, bg=PANEL)
+        row3.pack(fill="x")
+        ttk.Label(row3, text="RAM (MB):", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(row3, textvariable=self.ram_var, values=["4096", "6144", "8192", "12288"], width=6, state="readonly").pack(side="left", padx=(0, 12))
+        ttk.Label(row3, text="Cores:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(row3, textvariable=self.cores_var, values=["4", "6", "8", "10"], width=4, state="readonly").pack(side="left", padx=(0, 12))
+        ttk.Label(row3, text="Window Res:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            row3,
             textvariable=self.res_var,
-            values=["1920x1080/320", "1280x720/240", "900x1600/320", ""],
-            width=14,
-        ).pack(side="left")
+            values=["1920x1080/320", "1600x900/280", "1280x720/240", "900x1600/320", ""],
+            width=15,
+        ).pack(side="left", padx=(0, 12))
+        ttk.Label(row3, text="FPS:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(row3, textvariable=self.fps_var, values=["60", "90", "120"], width=4, state="readonly").pack(side="left")
 
         # Main split: Apps list on left, Sideload + Log on right
         body = tk.Frame(self, bg=BG, padx=16)
         body.pack(fill="both", expand=True, pady=(0, 14))
 
-        left = tk.Frame(body, bg=PANEL, padx=12, pady=10)
+        left = tk.Frame(body, bg=PANEL, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
         left.pack(side="left", fill="both", expand=True, padx=(0, 10))
 
         app_top = tk.Frame(left, bg=PANEL)
@@ -159,7 +188,7 @@ class LiteDroidApp(tk.Tk):
         self._btn(app_top, "Refresh", self.refresh_packages).pack(side="right", padx=(0, 8))
 
         search_entry = tk.Entry(left, textvariable=self.search_var, bg=CARD, fg=FG, insertbackground=FG, relief="flat")
-        search_entry.pack(fill="x", ipady=5, pady=(0, 8))
+        search_entry.pack(fill="x", ipady=6, pady=(0, 8))
         self.search_var.trace_add("write", lambda *_: self._filter_packages())
 
         self.pkg_list = tk.Listbox(
@@ -180,7 +209,7 @@ class LiteDroidApp(tk.Tk):
         self._btn(app_btns, "Force Stop", self.on_force_stop).pack(side="left", padx=(0, 6))
         self._btn(app_btns, "Uninstall", self.on_uninstall, RED).pack(side="right")
 
-        right = tk.Frame(body, bg=PANEL, padx=12, pady=10, width=330)
+        right = tk.Frame(body, bg=PANEL, padx=12, pady=10, width=340, highlightbackground=BORDER, highlightthickness=1)
         right.pack(side="right", fill="both")
         right.pack_propagate(False)
 
@@ -245,6 +274,11 @@ class LiteDroidApp(tk.Tk):
             self.after(0, lambda s=serial: self._set_status(f"Ready ({s})", GREEN))
             if newly_ready:
                 self.after(0, self.refresh_packages)
+                if self.force_landscape_var.get():
+                    threading.Thread(
+                        target=lambda s=serial: apply_landscape_lock(self.tools.adb, s, True),
+                        daemon=True,
+                    ).start()
                 if self.initial_apks:
                     apks = list(self.initial_apks)
                     self.initial_apks.clear()
@@ -275,20 +309,19 @@ class LiteDroidApp(tk.Tk):
                 memory_mb=int(self.ram_var.get()),
                 cores=int(self.cores_var.get()),
             )
-            self._log(f"Starting {self.avd_var.get()} ({self.cores_var.get()} cores, {self.ram_var.get()} MB)...")
+            mode = "headless + scrcpy" if self.headless_var.get() else "windowed"
+            self._log(f"Starting {self.avd_var.get()} ({mode}, {self.cores_var.get()} cores, {self.ram_var.get()} MB)...")
             if self.headless_var.get():
                 threading.Thread(target=self._attach_scrcpy_when_ready, daemon=True).start()
         except Exception as exc:
             messagebox.showerror("Launch Failed", str(exc))
 
     def _attach_scrcpy_when_ready(self) -> None:
-        import time
-
         for _ in range(90):
             if self.ready and self.serial:
                 self.after(0, self.on_mirror_main)
                 return
-            time.sleep(1)
+            time.sleep(0.5)
 
     def on_stop(self) -> None:
         if not self.tools.adb or not self.serial:
@@ -308,19 +341,39 @@ class LiteDroidApp(tk.Tk):
                 max_fps=int(self.fps_var.get()),
                 gamepad_uhid=self.gamepad_var.get(),
                 new_display=False,
+                force_horizontal=self.force_landscape_var.get(),
+                forward_audio=self.audio_var.get(),
             )
-            self._log("Opened scrcpy main display mirror.")
+            self._log("Opened scrcpy mirror (20 Mbps Direct3D, raw PCM audio).")
         except Exception as exc:
             messagebox.showerror("scrcpy Error", str(exc))
+
+    def on_toggle_landscape(self) -> None:
+        if not self.tools.adb or not self.serial or not self.ready:
+            return
+        serial = self.serial
+        enabled = self.force_landscape_var.get()
+
+        def worker() -> None:
+            errs = apply_landscape_lock(self.tools.adb, serial, enabled=enabled)
+            if errs:
+                self._log(f"Orientation warning: {errs[0]}")
+            else:
+                self._log(f"Force Horizontal: {'ON (all apps locked landscape)' if enabled else 'OFF'}")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_optimize(self) -> None:
         serial = self._require_ready()
         if not serial or not self.tools.adb:
             return
+        force_horiz = self.force_landscape_var.get()
 
         def worker() -> None:
-            self._log("Applying performance, freeform, and de-bloat settings...")
-            settings_count, disabled_count = apply_performance_and_debloat(self.tools.adb, serial, self._log)
+            self._log("Applying smoothness, freeform, landscape lock, and de-bloat settings...")
+            settings_count, disabled_count = apply_performance_and_debloat(
+                self.tools.adb, serial, self._log, force_horizontal=force_horiz
+            )
             self._log(f"Done: applied {settings_count} settings, disabled {disabled_count} bloat packages.")
 
         threading.Thread(target=worker, daemon=True).start()
@@ -376,8 +429,10 @@ class LiteDroidApp(tk.Tk):
                 max_fps=int(self.fps_var.get()),
                 gamepad_uhid=self.gamepad_var.get(),
                 new_display=True,
+                force_horizontal=self.force_landscape_var.get(),
+                forward_audio=self.audio_var.get(),
             )
-            self._log(f"Opened {pkg} in a dedicated desktop window.")
+            self._log(f"Opened {pkg} in a dedicated horizontal desktop window.")
         except Exception as exc:
             messagebox.showerror("scrcpy Error", str(exc))
 
@@ -436,6 +491,7 @@ class LiteDroidApp(tk.Tk):
 
 
 if __name__ == "__main__":
+    _enable_dpi_awareness()
     cli_apks = [Path(arg) for arg in sys.argv[1:] if Path(arg).is_file()]
     app = LiteDroidApp(initial_apks=cli_apks)
     app.mainloop()
